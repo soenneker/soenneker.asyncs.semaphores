@@ -3,15 +3,15 @@ using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Threading.Tasks.Sources;
-using Soenneker.Queues.Intrusive.Abstractions;
 
 namespace Soenneker.Asyncs.Semaphores;
 
-internal sealed class Waiter : IValueTaskSource<SemaphoreLease>, IIntrusiveNode<Waiter>
+internal sealed class Waiter : WaiterNode, IValueTaskSource<SemaphoreLease>
 {
-    private const int _completedBit = 1 << 16;
+    private const int _completedBit = 4;
     private const int _consumedBit = 1;
     private const int _dequeuedBit = 2;
+
     // Keep common bursts reusable without permanently rooting peak queue depth per thread.
     private const int _maxPooledWaiters = 64;
 
@@ -22,22 +22,12 @@ internal sealed class Waiter : IValueTaskSource<SemaphoreLease>, IIntrusiveNode<
     private static Waiter? _localPool;
 
     private int _state;
-    private int _reclamationState;
     private ManualResetValueTaskSourceCore<SemaphoreLease> _core = new() {RunContinuationsAsynchronously = true};
-    private CancellationToken _cancellationToken;
     private CancellationTokenRegistration _registration;
     private bool _cancellable;
-    private short _queuedVersion;
-    private Waiter? _next;
 
     private Waiter()
     {
-    }
-
-    public ref Waiter? Next
-    {
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        get => ref _next;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -48,8 +38,8 @@ internal sealed class Waiter : IValueTaskSource<SemaphoreLease>, IIntrusiveNode<
         if (waiter is not null)
         {
             _pooledCount--;
-            _localPool = waiter._next;
-            waiter._next = null;
+            _localPool = (Waiter?)waiter.Next;
+            waiter.Next = null;
             return waiter;
         }
 
@@ -65,8 +55,6 @@ internal sealed class Waiter : IValueTaskSource<SemaphoreLease>, IIntrusiveNode<
     {
         if (cancellationToken.CanBeCanceled)
             RegisterCancellation(cancellationToken);
-        else
-            _cancellable = false;
 
         return new ValueTask<SemaphoreLease>(this, _core.Version);
     }
@@ -74,36 +62,23 @@ internal sealed class Waiter : IValueTaskSource<SemaphoreLease>, IIntrusiveNode<
     private void RegisterCancellation(CancellationToken cancellationToken)
     {
         _cancellable = true;
-        _queuedVersion = _core.Version;
-        Volatile.Write(ref _state, (ushort)_queuedVersion);
-
-        if (cancellationToken.IsCancellationRequested)
+        _registration = cancellationToken.UnsafeRegister(static (state, token) =>
         {
-            if (TryComplete(_core.Version))
-                _core.SetException(new OperationCanceledException(cancellationToken));
-
-            return;
-        }
-
-        _cancellationToken = cancellationToken;
-        _registration = cancellationToken.UnsafeRegister(static state => ((Waiter)state!).Cancel(), this);
+            var waiter = (Waiter)state!;
+            if (waiter.TryComplete())
+                waiter._core.SetException(new OperationCanceledException(token));
+        }, this);
     }
 
+    // Registration disposal joins the callback before reuse. A canceled rental
+    // also waits for both dequeue and consumption before resetting this word.
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private bool TryComplete(short version)
-        => Interlocked.CompareExchange(ref _state, (ushort)version | _completedBit, (ushort)version) == (ushort)version;
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    internal void Cancel()
-    {
-        if (TryComplete(_queuedVersion))
-            _core.SetException(new OperationCanceledException(_cancellationToken));
-    }
+    private bool TryComplete() => Interlocked.CompareExchange(ref _state, _completedBit, 0) == 0;
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal bool TryGrant(AsyncSemaphore semaphore)
     {
-        if (_cancellable && !TryComplete(_queuedVersion))
+        if (_cancellable && !TryComplete())
             return false;
 
         _core.SetResult(new SemaphoreLease(semaphore));
@@ -150,7 +125,6 @@ internal sealed class Waiter : IValueTaskSource<SemaphoreLease>, IIntrusiveNode<
     {
         _registration.Dispose();
         _registration = default;
-        _cancellationToken = default;
     }
 
     public ValueTaskSourceStatus GetStatus(short token) => _core.GetStatus(token);
@@ -159,12 +133,9 @@ internal sealed class Waiter : IValueTaskSource<SemaphoreLease>, IIntrusiveNode<
         => _core.OnCompleted(continuation, state, token, flags);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    internal void ReturnUnused() => Recycle(this);
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    internal void MarkConsumed()
+    private void MarkConsumed()
     {
-        if ((Interlocked.Or(ref _reclamationState, _consumedBit) & _dequeuedBit) != 0)
+        if ((Interlocked.Or(ref _state, _consumedBit) & _dequeuedBit) != 0)
         {
             _cancellable = false;
             Recycle(this);
@@ -174,7 +145,7 @@ internal sealed class Waiter : IValueTaskSource<SemaphoreLease>, IIntrusiveNode<
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal void MarkDequeued()
     {
-        if ((Interlocked.Or(ref _reclamationState, _dequeuedBit) & _consumedBit) != 0)
+        if ((Interlocked.Or(ref _state, _dequeuedBit) & _consumedBit) != 0)
         {
             _cancellable = false;
             Recycle(this);
@@ -184,12 +155,12 @@ internal sealed class Waiter : IValueTaskSource<SemaphoreLease>, IIntrusiveNode<
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static void Recycle(Waiter waiter)
     {
-        waiter._reclamationState = 0;
+        waiter._state = 0;
         if (_pooledCount >= _maxPooledWaiters)
             return;
 
         _pooledCount++;
-        waiter._next = _localPool;
+        waiter.Next = _localPool;
         _localPool = waiter;
     }
 }

@@ -13,7 +13,6 @@ public sealed class AsyncSemaphore : IAsyncSemaphore
 
     // Low 32 bits: signed permit/waiter count. High 32 bits: handoffs awaiting the single queue consumer.
     private long _state;
-    private int _useOverflowQueue;
     private Waiter? _frontWaiter;
     private WaiterQueue? _waiterQueue;
 
@@ -96,44 +95,38 @@ public sealed class AsyncSemaphore : IAsyncSemaphore
     [MethodImpl(MethodImplOptions.NoInlining)]
     private ValueTask<SemaphoreLease> AcquireSlow(long state)
     {
-        Waiter waiter = Waiter.Rent();
-
-        if (DecrementCount(state) >= 0)
-        {
-            waiter.ReturnUnused();
+        long updated = DecrementCount(state);
+        if (GetCount(updated) >= 0)
             return new ValueTask<SemaphoreLease>(new SemaphoreLease(this));
-        }
 
+        Waiter waiter = Waiter.Rent();
         ValueTask<SemaphoreLease> result = waiter.NewValueTask();
-        Publish(waiter);
+        Publish(waiter, updated);
         return result;
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
     private ValueTask<SemaphoreLease> AcquireSlow(long state, CancellationToken cancellationToken)
     {
-        Waiter waiter = Waiter.Rent();
-
-        if (DecrementCount(state) >= 0)
-        {
-            waiter.ReturnUnused();
+        long updated = DecrementCount(state);
+        if (GetCount(updated) >= 0)
             return new ValueTask<SemaphoreLease>(new SemaphoreLease(this));
-        }
 
+        Waiter waiter = Waiter.Rent();
         ValueTask<SemaphoreLease> result = waiter.NewValueTask(cancellationToken);
-        Publish(waiter);
+        Publish(waiter, updated);
         return result;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private void Publish(Waiter waiter)
+    private void Publish(Waiter waiter, long updated)
     {
-        if (Volatile.Read(ref _useOverflowQueue) != 0 ||
-            Interlocked.CompareExchange(ref _frontWaiter, waiter, null) is not null)
-        {
-            Volatile.Write(ref _useOverflowQueue, 1);
-            (Volatile.Read(ref _waiterQueue) ?? CreateWaiterQueue()).Queue.Enqueue(waiter);
-        }
+        // Only the first unassigned waiter with no pending drain can use the
+        // slot. A concurrent direct release may still be detaching its waiter.
+        if (updated == uint.MaxValue && Interlocked.CompareExchange(ref _frontWaiter, waiter, null) is null)
+            return;
+
+        (Volatile.Read(ref _waiterQueue) ?? CreateWaiterQueue()).Queue.Enqueue(waiter);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -172,7 +165,7 @@ public sealed class AsyncSemaphore : IAsyncSemaphore
             state = observed;
         }
 
-        if (state == uint.MaxValue)
+        if (CanHandoffDirectly(state))
         {
             long observed = Interlocked.CompareExchange(ref _state, 0, state);
 
@@ -195,7 +188,7 @@ public sealed class AsyncSemaphore : IAsyncSemaphore
         {
             int count = GetCount(state);
             int pending = GetPendingHandoffs(state);
-            bool direct = count == -1 && pending == 0;
+            bool direct = CanHandoffDirectly(state);
             long updated = Compose(count + 1, direct || count >= 0 ? pending : pending + 1);
             long observed = Interlocked.CompareExchange(ref _state, updated, state);
 
@@ -231,7 +224,7 @@ public sealed class AsyncSemaphore : IAsyncSemaphore
                 throw new SemaphoreFullException();
 
             int handoffs = Math.Min(releaseCount, -Math.Min(count, 0));
-            bool direct = handoffs == 1 && count + releaseCount == 0 && pending == 0;
+            bool direct = releaseCount == 1 && CanHandoffDirectly(state);
             long updated = Compose(count + releaseCount, pending + (direct ? 0 : handoffs));
             long observed = Interlocked.CompareExchange(ref _state, updated, state);
 
@@ -270,40 +263,32 @@ public sealed class AsyncSemaphore : IAsyncSemaphore
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private int DecrementCount(long state)
+    private long DecrementCount(long state)
     {
-        if (state == 0)
-        {
-            long observed = Interlocked.CompareExchange(ref _state, uint.MaxValue, 0);
-
-            if (observed == 0)
-                return -1;
-
-            state = observed;
-        }
-
         while (true)
         {
-            int count = GetCount(state) - 1;
-            long observed = Interlocked.CompareExchange(ref _state, WithCount(state, count), state);
+            long updated = WithCount(state, GetCount(state) - 1);
+            long observed = Interlocked.CompareExchange(ref _state, updated, state);
 
             if (observed == state)
-                return count;
+                return updated;
 
             state = observed;
         }
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private bool CanHandoffDirectly(long state)
+    {
+        // A final overflow waiter still needs the queue consumer. Claim that
+        // handoff in the release CAS so a new arrival cannot take its turn.
+        return state == uint.MaxValue && Volatile.Read(ref _frontWaiter) is not null;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void ReleaseFinalWaiter()
     {
-        if (Volatile.Read(ref _useOverflowQueue) != 0)
-        {
-            AddHandoff();
-            return;
-        }
-
-        Waiter? waiter = TakeFrontWaiter();
+        Waiter? waiter = Interlocked.Exchange(ref _frontWaiter, null);
 
         if (waiter is null)
         {
@@ -315,7 +300,8 @@ public sealed class AsyncSemaphore : IAsyncSemaphore
             return;
 
         waiter.MarkDequeued();
-        RestoreCanceledHandoff();
+        if (IncrementCountOnly() <= 0)
+            AddHandoff();
     }
 
     private void AddHandoff()
@@ -324,30 +310,6 @@ public sealed class AsyncSemaphore : IAsyncSemaphore
 
         if (GetPendingHandoffs(state) == 1)
             DrainWaiters(1);
-    }
-
-    private void RestoreCanceledHandoff()
-    {
-        long state = Volatile.Read(ref _state);
-
-        while (true)
-        {
-            int count = GetCount(state) + 1;
-            long observed = Interlocked.CompareExchange(ref _state, WithCount(state, count), state);
-
-            if (observed != state)
-            {
-                state = observed;
-                continue;
-            }
-
-            if (count == 0)
-                ReleaseFinalWaiter();
-            else if (count < 0)
-                AddHandoff();
-
-            return;
-        }
     }
 
     private void DrainWaiters(int claimedHandoffs)
@@ -378,25 +340,11 @@ public sealed class AsyncSemaphore : IAsyncSemaphore
                     remaining++;
             }
 
-            long state = Volatile.Read(ref _state);
-
-            while (true)
-            {
-                int pending = GetPendingHandoffs(state);
-                int next = pending - claimedHandoffs;
-                long observed = Interlocked.CompareExchange(ref _state, state - ((long)claimedHandoffs << 32), state);
-
-                if (observed == state)
-                {
-                    if (next == 0)
-                        return;
-
-                    claimedHandoffs = next;
-                    break;
-                }
-
-                state = observed;
-            }
+            // Subtract only the high word. Concurrent permit changes need no retry.
+            long state = Interlocked.Add(ref _state, -((long)claimedHandoffs << 32));
+            claimedHandoffs = GetPendingHandoffs(state);
+            if (claimedHandoffs == 0)
+                return;
         }
     }
 
@@ -441,8 +389,13 @@ public sealed class AsyncSemaphore : IAsyncSemaphore
     private bool TryDequeueOverflow(out Waiter? waiter)
     {
         WaiterQueue? queue = Volatile.Read(ref _waiterQueue);
-        if (queue is not null)
-            return queue.Queue.TryDequeueSpinUntilLinked(out waiter);
+        if (queue is not null && queue.Queue.TryDequeueSpinUntilLinked(out WaiterNode node))
+        {
+            // A delayed await must not retain the rest of the queue.
+            node.Next = null;
+            waiter = (Waiter)node;
+            return true;
+        }
 
         waiter = null;
         return false;

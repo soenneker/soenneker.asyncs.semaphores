@@ -50,4 +50,49 @@ public sealed class SemaphoreRegressionTests
         await Assert.That(violations).IsEqualTo(0);
         await Assert.That(semaphore.CurrentCount).IsEqualTo(permits);
     }
+
+    [Test]
+    public async ValueTask Alternating_bursts_and_single_waiters_preserve_order_and_cancellation()
+    {
+        var semaphore = new AsyncSemaphore(1);
+        for (int i = 0; i < 256; i++)
+        {
+            using var source = new CancellationTokenSource();
+            SemaphoreLease holder = await semaphore.Acquire();
+            ValueTask<SemaphoreLease> first = semaphore.Acquire();
+            ValueTask<SemaphoreLease> canceled = semaphore.Acquire(source.Token);
+            ValueTask<SemaphoreLease> last = semaphore.Acquire();
+            source.Cancel();
+            if ((i & 1) == 0)
+                await ConsumeCanceled(canceled, source.Token);
+
+            holder.Dispose();
+            if (!first.IsCompletedSuccessfully || last.IsCompleted)
+                throw new InvalidOperationException("Waiters were granted out of order.");
+            (await first).Dispose();
+            (await last).Dispose();
+
+            if ((i & 1) != 0)
+                await ConsumeCanceled(canceled, source.Token);
+
+            holder = await semaphore.Acquire();
+            ValueTask<SemaphoreLease> single = semaphore.Acquire();
+            holder.Dispose();
+            (await single).Dispose();
+        }
+
+        await Assert.That(semaphore.CurrentCount).IsEqualTo(1);
+
+        static async ValueTask ConsumeCanceled(ValueTask<SemaphoreLease> pending, CancellationToken token)
+        {
+            try
+            {
+                (await pending).Dispose();
+                throw new InvalidOperationException("Cancellation was lost.");
+            }
+            catch (OperationCanceledException exception) when (exception.CancellationToken == token)
+            {
+            }
+        }
+    }
 }
