@@ -96,26 +96,28 @@ internal sealed class Waiter : WaiterNode, IValueTaskSource<SemaphoreLease>
     [MethodImpl(MethodImplOptions.NoInlining)]
     private SemaphoreLease GetCancellableResult(short token)
     {
-        SemaphoreLease result;
+        // Failed waiters can still be queued. Only a grant allows immediate reuse.
+        bool granted = false;
 
         try
         {
-            result = _core.GetResult(token);
+            SemaphoreLease result = _core.GetResult(token);
+            granted = true;
+            return result;
         }
-        catch
+        finally
         {
             ResetCancellation();
             _core.Reset();
-            MarkConsumed();
-            throw;
+
+            if (granted)
+            {
+                _cancellable = false;
+                Recycle(this);
+            }
+            else
+                MarkConsumed();
         }
-
-        ResetCancellation();
-        _cancellable = false;
-
-        _core.Reset();
-        Recycle(this);
-        return result;
     }
 
     private void ResetCancellation()
