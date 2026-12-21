@@ -210,10 +210,28 @@ public sealed class AsyncSemaphore : IAsyncSemaphore
         }
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private int ReleaseCore(int releaseCount)
     {
         long state = Volatile.Read(ref _state);
+        int count = GetCount(state);
 
+        // No waiting acquirers. Increment the low word without disturbing pending handoffs.
+        if (count >= 0 && count <= MaxCount - releaseCount)
+        {
+            long observed = Interlocked.CompareExchange(ref _state, state + releaseCount, state);
+            if (observed == state)
+                return count;
+
+            state = observed;
+        }
+
+        return ReleaseSlow(state, releaseCount);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private int ReleaseSlow(long state, int releaseCount)
+    {
         while (true)
         {
             int count = GetCount(state);

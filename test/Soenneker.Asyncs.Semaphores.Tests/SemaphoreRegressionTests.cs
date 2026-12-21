@@ -11,6 +11,7 @@ public sealed class SemaphoreRegressionTests
     [Arguments(1)]
     [Arguments(2)]
     [Arguments(32)]
+    [Arguments(129)]
     public async ValueTask Releasing_an_all_canceled_queue_restores_permits(int count, CancellationToken cancellationToken)
     {
         var semaphore = new AsyncSemaphore(0, count);
@@ -94,5 +95,38 @@ public sealed class SemaphoreRegressionTests
             {
             }
         }
+    }
+
+    [Test]
+    public async ValueTask Batch_release_preserves_count_when_capacity_is_exceeded()
+    {
+        var semaphore = new AsyncSemaphore(1, 4);
+        await Assert.That(semaphore.Release(2)).IsEqualTo(1);
+        await Assert.That(() => semaphore.Release(2)).Throws<SemaphoreFullException>();
+        await Assert.That(() => semaphore.Release(int.MaxValue)).Throws<SemaphoreFullException>();
+        await Assert.That(semaphore.CurrentCount).IsEqualTo(3);
+        await Assert.That(semaphore.Release()).IsEqualTo(3);
+    }
+
+    [Test]
+    public async ValueTask Concurrent_single_releases_cannot_exceed_maximum(CancellationToken cancellationToken)
+    {
+        var semaphore = new AsyncSemaphore(0, 1);
+        int successes = 0;
+        await Task.WhenAll(Enumerable.Range(0, 16).Select(_ => Task.Run(() =>
+        {
+            try
+            {
+                if (semaphore.Release() != 0)
+                    throw new InvalidOperationException("Unexpected previous permit count.");
+                Interlocked.Increment(ref successes);
+            }
+            catch (SemaphoreFullException)
+            {
+            }
+        }, cancellationToken)));
+
+        await Assert.That(successes).IsEqualTo(1);
+        await Assert.That(semaphore.CurrentCount).IsEqualTo(1);
     }
 }
